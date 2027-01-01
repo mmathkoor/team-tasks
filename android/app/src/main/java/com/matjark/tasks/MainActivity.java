@@ -2,6 +2,8 @@ package com.matjark.tasks;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.DownloadManager;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -10,13 +12,18 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Message;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
+import android.util.Base64;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
+import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -31,7 +38,12 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 
 public class MainActivity extends AppCompatActivity {
 
@@ -105,9 +117,40 @@ public class MainActivity extends AppCompatActivity {
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         settings.setSupportZoom(false);
-        settings.setUserAgentString(settings.getUserAgentString() + " MatjarkTasksAPK/2.0");
+        settings.setSupportMultipleWindows(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
+        settings.setUserAgentString(settings.getUserAgentString() + " MatjarkTasksAPK/2.1");
 
         webView.addJavascriptInterface(new AndroidNotificationBridge(), "AndroidApp");
+
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            if (url == null || url.isEmpty()) return;
+            if (url.startsWith("blob:") || url.startsWith("data:")) {
+                Toast.makeText(MainActivity.this, "جارٍ تجهيز الملف للتنزيل...", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            try {
+                Uri dlUri = Uri.parse(url);
+                String guessName = URLUtil.guessFileName(url, contentDisposition, mimetype);
+                DownloadManager.Request req = new DownloadManager.Request(dlUri);
+                if (mimetype != null && !mimetype.isEmpty()) req.setMimeType(mimetype);
+                String cookie = CookieManager.getInstance().getCookie(url);
+                if (cookie != null) req.addRequestHeader("Cookie", cookie);
+                if (userAgent != null) req.addRequestHeader("User-Agent", userAgent);
+                req.setTitle(guessName);
+                req.setDescription("جارٍ تنزيل الملف من متجرك");
+                req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, guessName);
+                DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                if (dm != null) {
+                    dm.enqueue(req);
+                    Toast.makeText(MainActivity.this, "بدأ تنزيل: " + guessName, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+            } catch (Exception ignored) {
+            }
+            openExternalUri(Uri.parse(url));
+        });
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -118,19 +161,7 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                Uri uri = request.getUrl();
-                String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase() : "";
-                String host = uri.getHost() != null ? uri.getHost().toLowerCase() : "";
-
-                if ("whatsapp".equals(scheme) || "tel".equals(scheme) || "mailto".equals(scheme)
-                        || host.contains("wa.me") || host.contains("api.whatsapp.com")) {
-                    try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, uri));
-                    } catch (Exception ignored) {
-                    }
-                    return true;
-                }
-                return false;
+                return handleOverrideUri(request.getUrl());
             }
         });
 
@@ -138,6 +169,26 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
                 runOnUiThread(() -> request.grant(request.getResources()));
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                WebView tempView = new WebView(MainActivity.this);
+                tempView.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
+                        Uri u = request.getUrl();
+                        if (u != null && !handleOverrideUri(u)) {
+                            openExternalUri(u);
+                        }
+                        v.destroy();
+                        return true;
+                    }
+                });
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(tempView);
+                resultMsg.sendToTarget();
+                return true;
             }
 
             @Override
@@ -259,7 +310,194 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private boolean handleOverrideUri(Uri uri) {
+        if (uri == null) return false;
+        String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase() : "";
+        String host = uri.getHost() != null ? uri.getHost().toLowerCase() : "";
+        if ("whatsapp".equals(scheme) || "tel".equals(scheme) || "mailto".equals(scheme)
+                || "rawbt".equals(scheme) || "intent".equals(scheme)
+                || host.contains("wa.me") || host.contains("api.whatsapp.com")
+                || host.contains("maps.google.com") || host.contains("goo.gl")) {
+            openExternalUri(uri);
+            return true;
+        }
+        return false;
+    }
+
+    private void openExternalUri(Uri uri) {
+        if (uri == null) return;
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            runOnUiThread(() ->
+                Toast.makeText(MainActivity.this, "لا يوجد تطبيق مناسب لفتح هذا الرابط", Toast.LENGTH_SHORT).show()
+            );
+        }
+    }
+
+    private String sanitizeFileName(String rawName) {
+        String n = rawName != null ? rawName.trim() : "invoice.pdf";
+        n = n.replaceAll("[\\\\/:*?\"<>|]+", "_");
+        if (n.isEmpty() || ".".equals(n) || "..".equals(n)) n = "invoice.pdf";
+        return n;
+    }
+
+    private byte[] decodeBase64Payload(String raw) {
+        if (raw == null || raw.isEmpty()) return new byte[0];
+        String clean = raw;
+        int comma = clean.indexOf(',');
+        if (comma >= 0 && clean.substring(0, comma).contains("base64")) {
+            clean = clean.substring(comma + 1);
+        }
+        return Base64.decode(clean, Base64.DEFAULT);
+    }
+
+    private boolean isPackageInstalled(String pkg) {
+        try {
+            getPackageManager().getPackageInfo(pkg, 0);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void saveBytesToDownloads(byte[] data, String fileName, String mimeType) {
+        String safeName = sanitizeFileName(fileName);
+        String mime = (mimeType != null && !mimeType.isEmpty()) ? mimeType : "application/pdf";
+        try {
+            Uri savedUri = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                values.put(MediaStore.Downloads.MIME_TYPE, mime);
+                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                values.put(MediaStore.Downloads.IS_PENDING, 1);
+                savedUri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (savedUri != null) {
+                    try (OutputStream os = getContentResolver().openOutputStream(savedUri)) {
+                        if (os != null) os.write(data);
+                    }
+                    values.clear();
+                    values.put(MediaStore.Downloads.IS_PENDING, 0);
+                    getContentResolver().update(savedUri, values, null, null);
+                }
+            } else {
+                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (!dir.exists()) dir.mkdirs();
+                File outFile = new File(dir, safeName);
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    fos.write(data);
+                }
+                savedUri = FileProvider.getUriForFile(MainActivity.this, getPackageName() + ".fileprovider", outFile);
+            }
+            final Uri openUri = savedUri;
+            runOnUiThread(() -> {
+                Toast.makeText(MainActivity.this, "تم حفظ الملف في التنزيلات: " + safeName, Toast.LENGTH_LONG).show();
+                if (openUri != null) {
+                    try {
+                        Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                        viewIntent.setDataAndType(openUri, mime);
+                        viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(Intent.createChooser(viewIntent, "فتح " + safeName));
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        } catch (Exception e) {
+            runOnUiThread(() ->
+                Toast.makeText(MainActivity.this, "تعذّر حفظ الملف: " + e.getMessage(), Toast.LENGTH_LONG).show()
+            );
+        }
+    }
+
+    private void shareBytesNative(byte[] data, String fileName, String mimeType, String text, String waPhone) {
+        String safeName = sanitizeFileName(fileName);
+        String mime = (mimeType != null && !mimeType.isEmpty()) ? mimeType : "application/pdf";
+        try {
+            File dir = new File(getCacheDir(), "shared_files");
+            if (!dir.exists()) dir.mkdirs();
+            File outFile = new File(dir, safeName);
+            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                fos.write(data);
+            }
+            Uri contentUri = FileProvider.getUriForFile(MainActivity.this, getPackageName() + ".fileprovider", outFile);
+
+            String digitsPhone = waPhone != null ? waPhone.replaceAll("\\D+", "") : "";
+            Intent sendIntent = new Intent(Intent.ACTION_SEND);
+            sendIntent.setType(mime);
+            sendIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
+            if (text != null && !text.isEmpty()) {
+                sendIntent.putExtra(Intent.EXTRA_TEXT, text);
+            }
+            sendIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+            // إذا حُدّد رقم عميل وكان واتساب مثبتاً نفتح المحادثة مباشرة مع إرفاق ملف الـ PDF
+            if (!digitsPhone.isEmpty()) {
+                String waPkg = isPackageInstalled("com.whatsapp") ? "com.whatsapp"
+                        : (isPackageInstalled("com.whatsapp.w4b") ? "com.whatsapp.w4b" : null);
+                if (waPkg != null) {
+                    try {
+                        Intent waIntent = new Intent(sendIntent);
+                        waIntent.setPackage(waPkg);
+                        waIntent.putExtra("jid", digitsPhone + "@s.whatsapp.net");
+                        waIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(waIntent);
+                        return;
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+
+            Intent chooser = Intent.createChooser(sendIntent, "إرسال " + safeName);
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(chooser);
+        } catch (Exception e) {
+            runOnUiThread(() ->
+                Toast.makeText(MainActivity.this, "تعذّر مشاركة الملف: " + e.getMessage(), Toast.LENGTH_LONG).show()
+            );
+        }
+    }
+
     public class AndroidNotificationBridge {
+        @JavascriptInterface
+        public boolean isNativeFileBridge() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public void openExternalUrl(String url) {
+            if (url == null || url.isEmpty()) return;
+            new Handler(Looper.getMainLooper()).post(() -> openExternalUri(Uri.parse(url)));
+        }
+
+        @JavascriptInterface
+        public void saveFileBase64(String base64Data, String fileName, String mimeType) {
+            try {
+                byte[] bytes = decodeBase64Payload(base64Data);
+                if (bytes.length == 0) return;
+                new Handler(Looper.getMainLooper()).post(() -> saveBytesToDownloads(bytes, fileName, mimeType));
+            } catch (Exception e) {
+                new Handler(Looper.getMainLooper()).post(() ->
+                    Toast.makeText(MainActivity.this, "خطأ في تجهيز الملف للتنزيل", Toast.LENGTH_SHORT).show()
+                );
+            }
+        }
+
+        @JavascriptInterface
+        public void shareFileBase64(String base64Data, String fileName, String mimeType, String text, String waPhone) {
+            try {
+                byte[] bytes = decodeBase64Payload(base64Data);
+                if (bytes.length == 0) return;
+                new Handler(Looper.getMainLooper()).post(() -> shareBytesNative(bytes, fileName, mimeType, text, waPhone));
+            } catch (Exception e) {
+                new Handler(Looper.getMainLooper()).post(() ->
+                    Toast.makeText(MainActivity.this, "خطأ في تجهيز الملف للإرسال", Toast.LENGTH_SHORT).show()
+                );
+            }
+        }
+
         @JavascriptInterface
         public void postNotification(String title, String body, String tag) {
             new Handler(Looper.getMainLooper()).post(() ->

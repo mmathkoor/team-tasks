@@ -318,7 +318,8 @@ function invoiceSendChoiceDialog(o, tplOpt) {
   $('ich_x').onclick = () => dlg.close();
   $('ich_txt').onclick = () => {
     dlg.close();
-    window.open(waHref, '_blank');
+    if (typeof safeOpenExternal === 'function') safeOpenExternal(waHref);
+    else window.open(waHref, '_blank');
   };
   $('ich_pdf').onclick = () => sendOrderInvoicePdf(o, $('ich_pdf'), tplOpt, { prebuiltFile: prebuiltPdf });
   $('ich_dl').onclick = () => sendOrderInvoicePdf(o, $('ich_dl'), tplOpt, { prebuiltFile: prebuiltPdf, mode: 'download_wa' });
@@ -1059,7 +1060,8 @@ function invoiceDialog(o) {
     $('iv_w').onclick = () => {
       const txt = invoiceText(o);
       const u = typeof waTextUrl === 'function' ? waTextUrl(o.phone, txt) : ('https://wa.me/' + (o.phone ? waPhone(o.phone) : '') + '?text=' + encodeURIComponent(txt));
-      window.open(u, '_blank');
+      if (typeof safeOpenExternal === 'function') safeOpenExternal(u);
+      else window.open(u, '_blank');
     };
     if (typeof buildInvoicePdfFile === 'function') {
       buildInvoicePdfFile(buildOrderPdfData(o, activeTpl)).then(f => { prebuiltPdf = f; }).catch(() => {});

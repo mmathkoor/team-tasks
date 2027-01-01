@@ -115,11 +115,32 @@ function jpegBytesToPdfBlob(jpegBytes, imgW, imgH) {
 
 function canvasToJpegUint8(canvas, quality = 0.92) {
   return new Promise((resolve, reject) => {
-    canvas.toBlob(async blob => {
-      if (!blob) return reject(new Error('تعذّر إنشاء صورة الـ PDF'));
-      const buf = await blob.arrayBuffer();
-      resolve(new Uint8Array(buf));
-    }, 'image/jpeg', quality);
+    const readBlob = blob => {
+      if (typeof blob.arrayBuffer === 'function') {
+        blob.arrayBuffer().then(buf => resolve(new Uint8Array(buf))).catch(reject);
+        return;
+      }
+      const fr = new FileReader();
+      fr.onload = () => resolve(new Uint8Array(fr.result));
+      fr.onerror = () => reject(new Error('تعذّر قراءة بيانات الـ PDF'));
+      fr.readAsArrayBuffer(blob);
+    };
+    try {
+      if (typeof canvas.toBlob === 'function') {
+        canvas.toBlob(blob => {
+          if (!blob) return reject(new Error('تعذّر إنشاء صورة الـ PDF'));
+          readBlob(blob);
+        }, 'image/jpeg', quality);
+      } else {
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        const bin = atob(dataUrl.split(',')[1] || '');
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        resolve(bytes);
+      }
+    } catch (e) {
+      reject(e);
+    }
   });
 }
 
@@ -451,6 +472,49 @@ async function generateInvoicePdfBlob(data) {
   return jpegBytesToPdfBlob(jpegBytes, W, H);
 }
 
+function isAndroidApkEnv() {
+  return (typeof window !== 'undefined' && !!window.AndroidApp)
+    || (typeof navigator !== 'undefined' && /MatjarkTasksAPK/i.test(navigator.userAgent || ''));
+}
+
+function hasNativeAndroidFileBridge() {
+  return typeof window !== 'undefined'
+    && !!window.AndroidApp
+    && typeof window.AndroidApp.shareFileBase64 === 'function'
+    && typeof window.AndroidApp.saveFileBase64 === 'function';
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => {
+      const s = String(fr.result || '');
+      const idx = s.indexOf(',');
+      resolve(idx >= 0 ? s.slice(idx + 1) : s);
+    };
+    fr.onerror = () => reject(new Error('تعذّر تحويل الملف للإرسال'));
+    fr.readAsDataURL(blob);
+  });
+}
+
+function safeOpenExternal(url) {
+  if (!url) return;
+  if (typeof window !== 'undefined' && window.AndroidApp && typeof window.AndroidApp.openExternalUrl === 'function') {
+    window.AndroidApp.openExternalUrl(url);
+    return;
+  }
+  const isDirectScheme = /^(whatsapp:|tel:|mailto:|rawbt:|https?:\/\/(wa\.me|api\.whatsapp\.com))/i.test(url);
+  if (isAndroidApkEnv() && isDirectScheme) {
+    // في النسخة القديمة من APK، window.open('_blank') يتجاهله WebView بينما location.href يفعّل shouldOverrideUrlLoading
+    window.location.href = url;
+    return;
+  }
+  const w = window.open(url, '_blank', 'noopener');
+  if (!w && isDirectScheme) {
+    window.location.href = url;
+  }
+}
+
 function waTextUrl(phone, text) {
   const ph = phone ? (typeof waPhone === 'function' ? waPhone(phone) : String(phone).replace(/\D/g, '')) : '';
   return 'https://wa.me/' + ph + '?text=' + encodeURIComponent(String(text || ''));
@@ -464,30 +528,99 @@ function safeInvoicePdfName(orderNo) {
 async function buildInvoicePdfFile(invoiceData) {
   const pdfBlob = await generateInvoicePdfBlob(invoiceData);
   const fileName = safeInvoicePdfName(invoiceData.orderNo);
-  return new File([pdfBlob], fileName, { type: 'application/pdf' });
+  if (typeof File === 'function') {
+    try {
+      return new File([pdfBlob], fileName, { type: 'application/pdf' });
+    } catch (e) {}
+  }
+  pdfBlob.name = fileName;
+  return pdfBlob;
 }
 
-function downloadFileBlob(fileOrBlob, fileName) {
+async function downloadFileBlob(fileOrBlob, fileName) {
+  if (typeof window !== 'undefined' && window.AndroidApp && typeof window.AndroidApp.saveFileBase64 === 'function') {
+    const b64 = await blobToBase64(fileOrBlob);
+    window.AndroidApp.saveFileBase64(b64, fileName, fileOrBlob.type || 'application/pdf');
+    return true;
+  }
+  if (isAndroidApkEnv()) {
+    return false;
+  }
   const url = URL.createObjectURL(fileOrBlob);
   const a = document.createElement('a');
   a.href = url;
   a.download = fileName;
+  a.rel = 'noopener';
+  a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 25000);
+  setTimeout(() => {
+    try { a.remove(); } catch (e) {}
+    try { URL.revokeObjectURL(url); } catch (e) {}
+  }, 60000);
+  return true;
 }
 
-// إرسال فاتورة PDF مباشرة (مرفق فعلي عبر مشاركة النظام / واتساب) مع بديل ذكي للتنزيل + واتساب
+function showOldApkPdfNotice(invoiceData, customerPhone, waHref) {
+  if (typeof dlg === 'undefined' || !dlg) {
+    safeOpenExternal(waHref);
+    return;
+  }
+  const appUrl = location.origin + '/';
+  const apkUrl = location.origin + '/apk';
+  dlg.innerHTML = '<h2>📱 تنزيل وإرسال PDF داخل تطبيق أندرويد</h2>' +
+    '<div style="padding:10px 12px;border-radius:10px;background:var(--soonsoft);color:var(--ink);border:1px solid var(--soon);margin-bottom:12px;font-size:13.5px;line-height:1.6">' +
+      '<b>سبب المشكلة:</b> النسخة المثبّتة حالياً من تطبيق أندرويد (APK) لا تدعم تنزيل ملفات <code>blob:</code> أو مشاركة ملف PDF مباشرة من داخل WebView.<br>' +
+      '<b>الحل الدائم:</b> ثبّت أحدث نسخة من التطبيق (<b>6.6.0</b>) أو افتح النظام في متصفح <b>Chrome</b>.' +
+    '</div>' +
+    '<div style="display:grid;gap:8px">' +
+      '<button type="button" class="p" id="apk_wa_now" style="background:#0d9488;border-color:#0d9488;color:#fff;padding:12px">💬 إرسال الفاتورة النصية عبر واتساب الآن</button>' +
+      '<button type="button" class="s" id="apk_cp_url" style="padding:10px">📋 نسخ رابط فتح التطبيق في Chrome</button>' +
+      '<button type="button" class="s" id="apk_cp_dl" style="padding:10px">📋 نسخ رابط تنزيل أحدث APK</button>' +
+    '</div>' +
+    '<div class="row dact"><button type="button" class="s" id="apk_n_x">إغلاق</button></div>';
+
+  $('apk_n_x').onclick = () => dlg.close();
+  $('apk_wa_now').onclick = () => {
+    dlg.close();
+    safeOpenExternal(waHref);
+  };
+  $('apk_cp_url').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(appUrl);
+      if (typeof toast === 'function') toast('تم نسخ الرابط — افتحه في Chrome ✓');
+    } catch (e) {
+      alert(appUrl);
+    }
+  };
+  $('apk_cp_dl').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(apkUrl);
+      if (typeof toast === 'function') toast('تم نسخ رابط التحديث — افتحه في Chrome ✓');
+    } catch (e) {
+      alert(apkUrl);
+    }
+  };
+  if (!dlg.open) dlg.showModal();
+}
+
+// إرسال فاتورة PDF مباشرة (مرفق فعلي عبر Android Bridge في APK أو Web Share API في المتصفح) مع بديل التنزيل + واتساب
 async function shareOrSendInvoicePdf(invoiceData, customerPhone, btnEl, opts) {
   const options = opts || {};
   const fileName = safeInvoicePdfName(invoiceData.orderNo);
+  const cleanPhone = customerPhone ? (typeof waPhone === 'function' ? waPhone(customerPhone) : String(customerPhone).replace(/\D/g, '')) : '';
   const caption = '🧾 فاتورة مبيعات #' + (invoiceData.orderNo || '') + ' — ' + (invoiceData.storeName || '') + '\n👤 العميل: ' + (invoiceData.customerName || '') + '\n💰 الإجمالي: ' + Number(invoiceData.total || 0).toLocaleString('en-US') + ' ' + (invoiceData.currency || 'ر.ي');
   const waHref = waTextUrl(customerPhone, caption + '\n📎 مرفق ملف الفاتورة الرسمي PDF (' + fileName + ')');
 
-  // 1) إذا تم تجهيز الملف مسبقاً قبل النقرة، نطلق navigator.share بشكل متزامن تماماً للحفاظ على User Activation
+  // 0) في التطبيق المثبّت القديم (بدون جسر الملفات الأصلي)، نمنع الفشل الصامت ونوجّه المستخدم بوضوح
+  if (isAndroidApkEnv() && !hasNativeAndroidFileBridge()) {
+    showOldApkPdfNotice(invoiceData, customerPhone, waHref);
+    return false;
+  }
+
+  // 1) في متصفح الجوال (Chrome/Safari): إذا تم تجهيز الملف مسبقاً قبل النقرة نطلق navigator.share متزامناً للحفاظ على User Activation
   let pdfFile = options.prebuiltFile || null;
-  if (pdfFile && options.mode !== 'download_wa' && navigator.share && (!navigator.canShare || navigator.canShare({ files: [pdfFile] }))) {
+  if (!hasNativeAndroidFileBridge() && pdfFile && options.mode !== 'download_wa' && navigator.share && (!navigator.canShare || navigator.canShare({ files: [pdfFile] }))) {
     try {
       await navigator.share({
         title: 'فاتورة #' + (invoiceData.orderNo || ''),
@@ -514,7 +647,25 @@ async function shareOrSendInvoicePdf(invoiceData, customerPhone, btnEl, opts) {
       btnEl.innerHTML = origTxt;
     }
 
-    // 2) إذا طلب المستخدم صراحة التنزيل + واتساب أو الجهاز لا يدعم مشاركة الملفات
+    // 2) داخل تطبيق أندرويد المحدّث (AndroidApk Bridge): حفظ حقيقي في التنزيلات أو إرفاق PDF مباشر في واتساب
+    if (hasNativeAndroidFileBridge()) {
+      const b64 = await blobToBase64(pdfFile);
+      if (options.mode === 'download_wa') {
+        window.AndroidApp.saveFileBase64(b64, fileName, 'application/pdf');
+        if (typeof toast === 'function') toast('تم حفظ ' + fileName + ' في التنزيلات ✓');
+        setTimeout(() => safeOpenExternal(waHref), 500);
+        return true;
+      }
+      if (options.mode === 'download') {
+        window.AndroidApp.saveFileBase64(b64, fileName, 'application/pdf');
+        if (typeof toast === 'function') toast('تم حفظ ' + fileName + ' في التنزيلات ✓');
+        return true;
+      }
+      window.AndroidApp.shareFileBase64(b64, fileName, 'application/pdf', caption, cleanPhone);
+      return true;
+    }
+
+    // 3) في المتصفح العادي (Chrome / Safari): محاولة مشاركة الملف مباشرة عبر نظام الجوال
     const canFileShare = !!(options.mode !== 'download_wa' && navigator.share && (!navigator.canShare || navigator.canShare({ files: [pdfFile] })));
     if (canFileShare) {
       try {
@@ -526,7 +677,6 @@ async function shareOrSendInvoicePdf(invoiceData, customerPhone, btnEl, opts) {
         return true;
       } catch (e) {
         if (e && e.name === 'AbortError') return false;
-        // إذا حظر المتصفح المشاركة بعد await التحميل الأولي، نفتح زر تأكيد بضغطة واحدة والملف الآن جاهز في الذاكرة
         if (typeof dlg !== 'undefined' && dlg) {
           dlg.innerHTML = '<h2>📄 إرسال فاتورة PDF مباشرة</h2>' +
             '<p class="m">تم تجهيز ملف الفاتورة <b>' + esc(fileName) + '</b> للعميل <b>' + esc(invoiceData.customerName || '') + '</b>. اضغط الزر الأخضر لاختيار تطبيق واتساب وإرسال الملف مرفقاً مباشرة:</p>' +
@@ -546,16 +696,16 @@ async function shareOrSendInvoicePdf(invoiceData, customerPhone, btnEl, opts) {
               dlg.close();
             } catch (err) {
               if (err && err.name === 'AbortError') return;
-              downloadFileBlob(pdfFile, fileName);
+              await downloadFileBlob(pdfFile, fileName);
               dlg.close();
-              window.open(waHref, '_blank');
+              safeOpenExternal(waHref);
               if (typeof toast === 'function') toast('تم تنزيل PDF وفتح واتساب — أرفق الملف في المحادثة ✓');
             }
           };
-          $('pdf_dl_wa').onclick = () => {
-            downloadFileBlob(pdfFile, fileName);
+          $('pdf_dl_wa').onclick = async () => {
+            await downloadFileBlob(pdfFile, fileName);
             dlg.close();
-            window.open(waHref, '_blank');
+            safeOpenExternal(waHref);
             if (typeof toast === 'function') toast('تم تنزيل PDF (' + fileName + ') وفتح واتساب ✓');
           };
           if (!dlg.open) dlg.showModal();
@@ -564,10 +714,12 @@ async function shareOrSendInvoicePdf(invoiceData, customerPhone, btnEl, opts) {
       }
     }
 
-    // 3) تنزيل الملف مباشرة وفتح واتساب فوراً بدون تأخير
-    downloadFileBlob(pdfFile, fileName);
-    window.open(waHref, '_blank');
-    if (typeof toast === 'function') toast('تم تنزيل ملف PDF (' + fileName + ') وفتح واتساب لإرفاقه ✓');
+    // 4) تنزيل الملف مباشرة وفتح واتساب
+    await downloadFileBlob(pdfFile, fileName);
+    if (options.mode !== 'download') {
+      safeOpenExternal(waHref);
+    }
+    if (typeof toast === 'function') toast('تم تنزيل ملف PDF (' + fileName + ') بنجاح ✓');
     return true;
   } catch (err) {
     if (err && err.name !== 'AbortError') {

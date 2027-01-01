@@ -473,7 +473,8 @@ async function repInvoiceSendChoiceDialog(o) {
     $('rch_x').onclick = () => dlg.close();
     $('rch_txt').onclick = () => {
       dlg.close();
-      window.open(waHref, '_blank');
+      if (typeof safeOpenExternal === 'function') safeOpenExternal(waHref);
+      else window.open(waHref, '_blank');
     };
     $('rch_pdf').onclick = () => sendRepInvoicePdf(o, $('rch_pdf'), { prebuiltFile: prebuiltPdf });
     $('rch_dl').onclick = () => sendRepInvoicePdf(o, $('rch_dl'), { prebuiltFile: prebuiltPdf, mode: 'download_wa' });
@@ -553,7 +554,8 @@ async function repInvoiceDialog(o) {
     if ($('riv_wa')) {
       $('riv_wa').onclick = () => {
         const u = typeof waTextUrl === 'function' ? waTextUrl(o.phone, rawText) : ('https://wa.me/' + (o.phone ? waPhone(o.phone) : '') + '?text=' + encodeURIComponent(rawText));
-        window.open(u, '_blank');
+        if (typeof safeOpenExternal === 'function') safeOpenExternal(u);
+        else window.open(u, '_blank');
       };
     }
     if ($('riv_bt')) {
